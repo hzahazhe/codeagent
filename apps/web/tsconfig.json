@@ -1,0 +1,32 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    // 关于 exactOptionalPropertyTypes：
+    // 打开后，`{ foo?: string }` 就不允许传 `foo: undefined`，
+    // 但 React 的 props、React Query 的 `data`（类型是 T | undefined）
+    // 几乎天生就是"可能为 undefined"的，打开后每处 <Comp x={maybeUndefined} />
+    // 都要额外写 `x: string | undefined`。收益很低、噪音很大，
+    // 而且传递 undefined 与"不传"在运行时的行为完全一致。
+    // 这里选择关闭，但保留 strict + noUncheckedIndexedAccess（这两个能抓真 bug）。
+    "exactOptionalPropertyTypes": false,
+    "useUnknownInCatchVariables": true,
+    "noEmit": true,
+    "isolatedModules": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "allowImportingTsExtensions": true,
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["src/*"]
+    }
+  },
+  "include": ["src"],
+  "references": [{ "path": "./tsconfig.node.json" }]
+}

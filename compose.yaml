@@ -1,0 +1,207 @@
+name: repoforge
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    container_name: repoforge-postgres
+    environment:
+      POSTGRES_USER: repoforge
+      POSTGRES_PASSWORD: repoforge
+      POSTGRES_DB: repoforge
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U repoforge"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - repoforge-net
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4-alpine
+    container_name: repoforge-redis
+    command: >
+      redis-server
+      --appendonly yes
+      --appendfsync everysec
+      --maxmemory-policy noeviction
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - repoforge-net
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    container_name: repoforge-api
+    ports:
+      - "8000:8000"
+    environment:
+      REPOFORGE_ENV: development
+      REPOFORGE_DATABASE_URL: postgresql+psycopg://repoforge:repoforge@postgres:5432/repoforge
+      REPOFORGE_REDIS_URL: redis://redis:6379/0
+      REPOFORGE_CELERY_BROKER_URL: redis://redis:6379/1
+      REPOFORGE_CELERY_RESULT_BACKEND: redis://redis:6379/2
+      REPOFORGE_ALLOWED_REPO_ROOTS: /workspace
+      REPOFORGE_WORKSPACE_ROOT: /tmp/repoforge-workspaces
+      REPOFORGE_ARTIFACT_ROOT: /tmp/repoforge-artifacts
+      REPOFORGE_MODEL_PROVIDER: ${REPOFORGE_MODEL_PROVIDER:-fake}
+      REPOFORGE_MODEL_NAME: ${REPOFORGE_MODEL_NAME:-fake-deterministic-v1}
+      REPOFORGE_MODEL_BASE_URL: ${REPOFORGE_MODEL_BASE_URL:-}
+      REPOFORGE_MODEL_API_KEY: ${REPOFORGE_MODEL_API_KEY:-}
+      REPOFORGE_EMBEDDING_PROVIDER: ${REPOFORGE_EMBEDDING_PROVIDER:-}
+      REPOFORGE_EMBEDDING_MODEL: ${REPOFORGE_EMBEDDING_MODEL:-fake-embedding-v1}
+      REPOFORGE_EMBEDDING_BASE_URL: ${REPOFORGE_EMBEDDING_BASE_URL:-}
+      REPOFORGE_EMBEDDING_API_KEY: ${REPOFORGE_EMBEDDING_API_KEY:-}
+      REPOFORGE_LOG_LEVEL: INFO
+    volumes:
+      - workspace_data:/tmp/repoforge-workspaces
+      - artifact_data:/tmp/repoforge-artifacts
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - repoforge-net
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: apps/worker/Dockerfile
+    container_name: repoforge-worker
+    environment:
+      REPOFORGE_ENV: development
+      REPOFORGE_DATABASE_URL: postgresql+psycopg://repoforge:repoforge@postgres:5432/repoforge
+      REPOFORGE_REDIS_URL: redis://redis:6379/0
+      REPOFORGE_CELERY_BROKER_URL: redis://redis:6379/1
+      REPOFORGE_CELERY_RESULT_BACKEND: redis://redis:6379/2
+      REPOFORGE_ALLOWED_REPO_ROOTS: /workspace
+      REPOFORGE_WORKSPACE_ROOT: /tmp/repoforge-workspaces
+      REPOFORGE_ARTIFACT_ROOT: /tmp/repoforge-artifacts
+      REPOFORGE_MODEL_PROVIDER: ${REPOFORGE_MODEL_PROVIDER:-fake}
+      REPOFORGE_MODEL_NAME: ${REPOFORGE_MODEL_NAME:-fake-deterministic-v1}
+      REPOFORGE_MODEL_BASE_URL: ${REPOFORGE_MODEL_BASE_URL:-}
+      REPOFORGE_MODEL_API_KEY: ${REPOFORGE_MODEL_API_KEY:-}
+      REPOFORGE_EMBEDDING_PROVIDER: ${REPOFORGE_EMBEDDING_PROVIDER:-}
+      REPOFORGE_EMBEDDING_MODEL: ${REPOFORGE_EMBEDDING_MODEL:-fake-embedding-v1}
+      REPOFORGE_EMBEDDING_BASE_URL: ${REPOFORGE_EMBEDDING_BASE_URL:-}
+      REPOFORGE_EMBEDDING_API_KEY: ${REPOFORGE_EMBEDDING_API_KEY:-}
+      REPOFORGE_LOG_LEVEL: INFO
+      REPOFORGE_WORKER_CONCURRENCY: 2
+    volumes:
+      - workspace_data:/tmp/repoforge-workspaces
+      - artifact_data:/tmp/repoforge-artifacts
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - repoforge-net
+    restart: unless-stopped
+
+  beat:
+    build:
+      context: .
+      dockerfile: apps/worker/Dockerfile
+    container_name: repoforge-beat
+    command: celery -A repoforge_worker.celery_app beat --loglevel=INFO
+    environment:
+      REPOFORGE_ENV: development
+      REPOFORGE_DATABASE_URL: postgresql+psycopg://repoforge:repoforge@postgres:5432/repoforge
+      REPOFORGE_REDIS_URL: redis://redis:6379/0
+      REPOFORGE_CELERY_BROKER_URL: redis://redis:6379/1
+      REPOFORGE_CELERY_RESULT_BACKEND: redis://redis:6379/2
+      REPOFORGE_LOG_LEVEL: INFO
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - repoforge-net
+    restart: unless-stopped
+
+  flower:
+    image: mher/flower:2.0
+    container_name: repoforge-flower
+    ports:
+      - "5555:5555"
+    environment:
+      CELERY_BROKER_URL: redis://redis:6379/1
+      FLOWER_PORT: 5555
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - repoforge-net
+    restart: unless-stopped
+
+  repository-mcp:
+    build:
+      context: .
+      dockerfile: apps/repository_mcp/Dockerfile
+    container_name: repoforge-repository-mcp
+    ports:
+      - "5100:5100"
+    environment:
+      REPOFORGE_ENV: development
+      REPOFORGE_MCP_TRANSPORT: http
+      REPOFORGE_MCP_ROOT: /tmp/repoforge-workspaces
+      REPOFORGE_MCP_READ_ONLY: "0"
+      REPOFORGE_REPOSITORY_MCP_HOST: 0.0.0.0
+      REPOFORGE_REPOSITORY_MCP_PORT: 5100
+    volumes:
+      - workspace_data:/tmp/repoforge-workspaces
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5100/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    networks:
+      - repoforge-net
+    restart: unless-stopped
+
+  web:
+    image: node:22-alpine
+    container_name: repoforge-web
+    working_dir: /app
+    command: >
+      sh -c "corepack enable && pnpm install --frozen-lockfile && pnpm --filter web dev --host 0.0.0.0"
+    ports:
+      - "5173:5173"
+    volumes:
+      - .:/app
+      - /app/node_modules
+      - /app/apps/web/node_modules
+    environment:
+      VITE_API_URL: http://api:8000
+    depends_on:
+      - api
+    networks:
+      - repoforge-net
+
+volumes:
+  postgres_data:
+  redis_data:
+  workspace_data:
+  artifact_data:
+
+networks:
+  repoforge-net:
+    driver: bridge

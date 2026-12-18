@@ -1,0 +1,122 @@
+[project]
+name = "repoforge"
+version = "0.1.0"
+description = "RepoForge - Safe, Durable and Evaluated Software Engineering Agent Platform"
+requires-python = ">=3.12"
+readme = "README.md"
+license = {text = "MIT"}
+authors = [
+    {name = "RepoForge Developer"}
+]
+
+# ─────────────────────────────────────────────────────────────
+# 运行时依赖
+# 说明：这里列出的是整个 monorepo 的运行期依赖，
+# 所有子包（packages/repoforge_core、apps/*）共享同一个虚拟环境。
+# ─────────────────────────────────────────────────────────────
+dependencies = [
+    "fastapi>=0.115,<1",
+    "uvicorn[standard]>=0.34,<1",
+    "pydantic>=2,<3",
+    "pydantic-settings>=2,<3",
+    "sqlalchemy[asyncio]>=2,<3",
+    "psycopg[binary]>=3,<4",
+    # pgvector：SQLAlchemy 的 Vector 类型，代码索引表（chunks.embedding）
+    # 和记忆表都用它。没有它 repositories.domain.models 无法导入。
+    "pgvector>=0.3,<1",
+    "alembic>=1.14,<2",
+    "celery[redis]>=5.6,<6",
+    "langgraph>=1.0,<2",
+    "langchain-core>=1.0,<2",
+    "langgraph-checkpoint-postgres>=2,<3",
+    "httpx>=0.28,<1",
+    "structlog>=24,<25",
+    "opentelemetry-api>=1,<2",
+    "opentelemetry-sdk>=1,<2",
+    "tree-sitter>=0.23,<1",
+    "tree-sitter-language-pack>=0.7,<1",
+    "redis>=5,<6",
+    "flower>=2,<3",
+]
+
+# ─────────────────────────────────────────────────────────────
+# 开发依赖（PEP 735 dependency groups，uv sync --all-groups 会安装）
+# ─────────────────────────────────────────────────────────────
+[dependency-groups]
+dev = [
+    "ruff>=0.8,<1",
+    "mypy>=1.13,<2",
+    "pytest>=8,<9",
+    "pytest-asyncio>=0.24,<1",
+    "coverage>=7,<8",
+]
+
+# ═════════════════════════════════════════════════════════════════
+# 构建配置：关键！
+#
+# 本项目是 monorepo，但没有给每个子包单独写 pyproject.toml。
+# 如果不在这里声明 build-system，`uv sync` 只会安装第三方依赖，
+# 不会把 packages/ 和 apps/ 下的源码装进虚拟环境，
+# 于是 `import repoforge_core` 会直接 ModuleNotFoundError。
+#
+# 这里用 hatchling 的 "多包 wheel" 能力：
+#   packages = [...多个源码目录...]
+# hatchling 会把每个目录按其 basename 装进 site-packages，
+# 例如 packages/repoforge_core/src/repoforge_core -> repoforge_core
+# 配合 uv 默认的 editable 安装，改代码立即生效，无需重装。
+# ═════════════════════════════════════════════════════════════════
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = [
+    "packages/repoforge_core/src/repoforge_core",
+    "apps/api/src/repoforge_api",
+    "apps/worker/src/repoforge_worker",
+    "apps/repository_mcp/src/repoforge_repository_mcp",
+]
+
+# ═════════════════════════════════════════════════════════════════
+# 工具配置
+# ═════════════════════════════════════════════════════════════════
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "W", "UP", "B", "C4", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+# 迁移脚本是生成的，允许长行与未排序导入
+"migrations/**" = ["E501", "I001"]
+# FastAPI 的依赖注入就是要在参数默认值里写 Query()/Depends()，B008 在这里是误报
+"apps/api/src/repoforge_api/routes/*.py" = ["B008"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+ignore_missing_imports = false
+
+[[tool.mypy.overrides]]
+module = [
+    "tree_sitter.*",
+    "tree_sitter_language_pack.*",
+    "celery.*",
+    "langgraph.*",
+    "langchain_core.*",
+    "langgraph_checkpoint_postgres.*",
+    "structlog.*",
+    "pgvector.*",
+]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

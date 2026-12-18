@@ -1,0 +1,62 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+*.so
+.venv/
+venv/
+env/
+
+# Node
+node_modules/
+.pnpm-store/
+apps/web/dist/
+apps/web/.vite/
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# IDE & Agent local notes
+.vscode/
+.idea/
+.workbuddy/
+*.swp
+*.swo
+*~
+
+# Testing
+.pytest_cache/
+.pytest_tmp/
+.mypy_cache/
+.ruff_cache/
+coverage/
+htmlcov/
+.tox/
+playwright-report/
+test-results/
+
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Project data
+workspace_data/
+artifact_data/
+repoforge-data/
+
+# Logs
+*.log
+
+# Docker
+docker-compose.override.yml
+
+# Lock files
+uv.lock
+pnpm-lock.yaml
