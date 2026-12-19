@@ -365,7 +365,11 @@ async def approve_run(
             )
         )
     ).scalar_one_or_none()
-    if existing_approval is not None:  # 正常主路径：原地将 PENDING 记录更新为 APPROVED/REJECTED
+    if existing_approval is not None:  # 正常主路径：先校验有效期，再原地将 PENDING 记录更新为 APPROVED/REJECTED
+        if existing_approval.expires_at is not None and now > existing_approval.expires_at:
+            existing_approval.status = ApprovalStatus.EXPIRED
+            await session.commit()
+            raise HTTPException(status_code=409, detail="该审批已过期，请重新发起运行")
         existing_approval.status = target_status
         existing_approval.decided_by = body.decided_by
         existing_approval.decision_reason = body.reason
@@ -450,9 +454,36 @@ async def cancel_run(
     if RunStateMachine.is_terminal(RunStatus(status)):
         raise HTTPException(status_code=409, detail="运行已处于终态，无法取消")
 
-    # 仅在数据库记录上打上“请求取消的时间戳”标记，不直接修改 run.status 为 cancelled
-    run.cancel_requested_at = datetime.now(UTC)
-    # 提交数据库更新
+    now = datetime.now(UTC)
+    # 记录用户请求取消的审计时间戳
+    run.cancel_requested_at = now
+    # 关键修复：当 Run 处于 QUEUED / WAITING_APPROVAL / PAUSED 时，当前并没有活跃 Worker 在轮询它；
+    # 若只打时间戳而不迁移状态，任务会永远卡死在 WAITING_APPROVAL。此时直接推进至终态 CANCELLED 并作废待审单；
+    # 若正在 RUNNING，则保持协作式取消，交由活跃 Worker 在下一个安全检查点优雅退出。
+    if status in (
+        RunStatus.QUEUED.value,
+        RunStatus.WAITING_APPROVAL.value,
+        RunStatus.PAUSED.value,
+    ):
+        run.status = RunStatus.CANCELLED
+        run.version = int(getattr(run, "version", 1) or 1) + 1
+        run.lease_owner = None
+        run.lease_expires_at = None
+        # 同步将关联的 PENDING 审批单置为 EXPIRED，避免审批列表残留幽灵待办
+        pending_approvals = (
+            await session.execute(
+                select(Approval).where(
+                    Approval.run_id == run_id,
+                    Approval.status == ApprovalStatus.PENDING,
+                )
+            )
+        ).scalars().all()
+        for pending in pending_approvals:
+            pending.status = ApprovalStatus.EXPIRED
+        await session.commit()
+        return {"status": "cancelled", "run_id": str(run_id)}
+
+    # RUNNING 态协作式取消：提交时间戳标记，等待 Worker 在检查点退出
     await session.commit()
     return {"status": "cancellation_requested", "run_id": str(run_id)}
 # ═════════════════════════════════════════════════════════════════
@@ -485,11 +516,13 @@ async def get_artifact(
     # 导入标准库路径处理模块
     from pathlib import Path
 
-    # 根据 run_id 和 artifact_type 联合查询对应的产物记录
+    # 根据 run_id 和 artifact_type 联合查询最新一条产物记录（UUIDv7 按时间递增，order_by desc + limit 1 杜绝重复行导致 MultipleResultsFound 500）
     result = await session.execute(
-        select(Artifact).where(Artifact.run_id == run_id, Artifact.artifact_type == artifact_type)
+        select(Artifact)
+        .where(Artifact.run_id == run_id, Artifact.artifact_type == artifact_type)
+        .order_by(Artifact.id.desc())
+        .limit(1)
     )
-    # 获取单条记录；若不存在则返回 None（如果数据库中有多条同名记录则会抛异常）
     artifact = result.scalar_one_or_none()
     if artifact is None:
         raise HTTPException(status_code=404, detail="产物不存在")

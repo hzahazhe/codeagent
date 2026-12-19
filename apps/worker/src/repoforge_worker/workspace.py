@@ -72,9 +72,9 @@ async def prepare_workspace(
 
     # 递归创建父目录（{workspace_root}/{run_id}），exist_ok=True 确保目录已存在时不报错
     dest.parent.mkdir(parents=True, exist_ok=True)
-    # 脏目录清理：若上次准备在中途崩溃留下了不完整目录（存在 dest 但无 .git），先彻底清空再重建
+    # 脏目录清理：若上次准备在中途崩溃留下了不完整目录（存在 dest 但无 .git），卸载到线程池清空再重建，避免阻塞事件循环
     if dest.exists():
-        shutil.rmtree(dest, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, dest, True)
 
     # 策略 1（优先）：尝试使用 git clone --local --no-hardlinks 克隆，保留完整提交历史同时物理隔离文件
     cloned = await _git_clone(source, dest)

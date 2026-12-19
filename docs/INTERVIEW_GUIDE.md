@@ -2,7 +2,7 @@
 
 这份指南帮你把 **RepoForge** 讲成一个“**真正懂工程治理、踩过真实大模型坑、有量化评测思维**”的校招高分项目。
 
-> **核心原则**：面试官不反感你用 AI 辅助写代码，反感的是“**自己没跑通、不知道为什么这样设计、简历吹了没实现的功能**”。目前仓库内 **AST Code GraphRAG 四路检索、L1–L4 分层记忆、复杂度路由器（Fast Path）、受控并行 Multi-Agent DAG、双模 MCP（stdio + Streamable HTTP）与受控自我进化** 均已接入生产主链路并有端到端测试（282 passed）兜底——只讲你亲手跑通且吃透的闭环，稳扎稳打。
+> **核心原则**：面试官不反感你用 AI 辅助写代码，反感的是“**自己没跑通、不知道为什么这样设计、简历吹了没实现的功能**”。目前仓库内 **AST Code GraphRAG 四路检索、L1–L4 分层记忆、`contexts/` 九层防注入上下文引擎、复杂度路由器（Fast Path）、受控并行 Multi-Agent DAG、双模 MCP（stdio + Streamable HTTP）、租约心跳与僵死回收、以及受控自我进化** 均已接入生产主链路并有全栈自动化测试（后端 297 passed + 前端 16 passed）兜底——只讲你亲手跑通且吃透的闭环，稳扎稳打。
 
 ---
 
@@ -20,7 +20,7 @@
    - 仔细看失败的 Case（Badcase）！面试官最爱问：“你跑真实模型时遇到过什么失败案例？怎么排查优化的？”——只要你亲自分析过 1~2 个真实 Badcase（比如模型没按 JSON 格式输出、或者改代码漏掉边界条件被 pytest 拦住后在 Repair Loop 里修好），真实感立刻拉满。
 
 2. **初始化 Git 并跑通全量门禁，建一个干净的 GitHub 仓库**
-   - 确认 `ruff check`、`pytest tests/`（282 passed）、`scripts/run_benchmark.py --mode smoke` 与 `--mode evolve` 全绿后再推送到自己的 GitHub。
+   - 确认 `ruff check`、`pytest tests/`（297 passed）、`pnpm --filter web test --run`（16 passed）、`scripts/run_benchmark.py --mode smoke` 与 `--mode evolve` 全绿后再推送到自己的 GitHub。
 
 3. **录一段 60~90 秒的演示录屏或准备好本地一键 Demo**
    - 展示：导入仓库 → 发起任务 → SSE 实时事件流 → 审批门暂停与批准 → Diff 查看与测试报告。
@@ -37,7 +37,7 @@
   - 多文件已批准计划（`>=2` 文件）自动经 **`Coordinator` + `ParallelDAGExecutor`** 编译无环 `GraphFragment`，按拓扑波次与角色级 `asyncio.Semaphore`（`max_concurrency`）并发修改，强制执行**权限单调衰减交集**、`BudgetReservation`（含 `synthesis_reserve` 保底）与上游失败级联 `BLOCKED`；
   - 内置**确定性计划校验器**（核验 `modify` 目标存在性并拦截越权路径）、**Plan Scope Drift 越界守卫**、**有限次动态 Re-plan** 与带失败反馈注入的 Reflexion 自动修复闭环。
 - **分层记忆系统（对标 Claude Code / Codex / Antigravity）**：将“确定性规则”与“概率性经验”解耦——L1 为工作记忆（Checkpoint + Context Compaction），L2 为仓库声明式规则层（自动加载 `REPOFORGE.md`/`AGENTS.md`/`CLAUDE.md` 与 `globs` 路径触发规则），L4 为 PostgreSQL+pgvector 跨任务经验库（`Candidate→8 步校验→Promote` 防投毒、`SUPERSEDED` 版本演化链、按类型半衰期时间衰减与结构化根因/踩坑沉淀）。
-- **Agent Harness 治理与纵深沙箱**：封装统一执行外壳，实现 Token/工具/时间预算账本、**上下文窗口自动压缩（Context Compaction，保持 tool_calls/tool 配对完整）**、连续 3 轮工具指纹死循环熔断与 `KEYED` 幂等去重；实现精准局部编辑工具 `workspace.edit_file`（Search-and-Replace + 唯一性校验），结合 `git clone --local --no-hardlinks` 物理隔离、`PolicyEngine` 敏感路径拦截与 `shell=False` 白名单沙箱，保障高危操作零逃逸。
+- **Agent Harness 治理、上下文防注入引擎与纵深沙箱**：封装统一执行外壳并接入 `ContextEngine`（九层预算裁剪、`<retrieved_context>` XML 闭合标签逃逸防御、`cache_friendly` 静态前缀缓存分离）与 `LoopStrategyRegistry`；实现 Token/工具/时间预算账本、**两阶段上下文窗口自动压缩（阶段 1 压冗长工具正文 + 阶段 2 按原子 `assistant+tool` 轮次归档，严格保持 `tool_call_id` 配对）**、连续 3 轮工具指纹死循环熔断与 `KEYED` 幂等去重；实现精准局部编辑工具 `workspace.edit_file`，结合 `git clone --local --no-hardlinks` 物理隔离、`PolicyEngine` 敏感路径拦截与 `shell=False` 白名单沙箱，保障高危操作零逃逸。
 - **两阶段代码检索（含 AST Code GraphRAG）与多模型适配**：基于 Python AST + Tree-sitter 提取代码符号与静态调用/导入依赖图（`IMPORTS`/`CALLS`/`INHERITS`，零 LLM 抽取消耗与零幻觉证据边）及标签传播社区摘要，并发融合 FTS、向量、符号与 GraphRAG 四路召回（Weighted RRF）并经 `CodeAwareReranker` / `HttpReranker` 二阶段重排；基于 `httpx` 实现 OpenAI 兼容协议适配层（支持 DeepSeek/Qwen/Ollama），解决命名空间工具名映射、畸形参数自纠与 429/5xx 指数退避重试。
 - **可观测、受控自我进化与自动化评测**：基于事件溯源实现 `GET /api/v1/runs/{run_id}/trace` 与自动信号提取；构建对标 `/learn` + Eval-Driven Gate 的受控自我进化闭环（失败模式挖掘 → 不可变安全红线硬校验 → `benchmark_repo` 真实评测门禁对比 → 审批后物化为 `.repoforge/rules/learned-*.md` 并支持 `.disabled` 秒级回滚）；单跳检索重排后 **Recall@1 60%→70%、Recall@3 80%→90%、Recall@5 100%、MRR 0.6833→0.8033**，多跳 Code GraphRAG 召回率 **100%**，安全拦截率 **100%**。
 
@@ -54,7 +54,7 @@
 
 ---
 
-## 四、校招面试官高频深挖 Top 12（附高分答题要点）
+## 四、校招面试官高频深挖 Top 13（附高分答题要点）
 
 ### Q1：你接入真实 LLM 做 Tool Calling 时，遇到过哪些只有真实 API 才会暴露的坑？
 **高分回答（结合你项目里的真实修复）**：
@@ -126,3 +126,10 @@
   2. **权限单调衰减（Monotonic Attenuation）**：执行前计算 `parent_run ∩ role_spec ∩ task_scope` 工具交集并通过 `allowed_tools_override` 下传 `AgentHarness`，子 Agent 绝无法提权；
   3. **层级预算预留（`BudgetReservation` + `synthesis_reserve`）**：编译期预先锁死汇总保底预算，子任务按预留上限运行并实时扣减，防子任务耗光总预算导致无法收尾；
   4. **上游失败级联阻断**：某波任务失败时，下游依赖任务直接标记为 `TaskStatus.BLOCKED` 跳过执行，绝不浪费 Token。
+
+### Q13：你的数据库层和上下文引擎在生产化改造中排过哪些真实大坑？
+**高分回答**：
+1. **ORM 枚举与 PostgreSQL 迁移错配**：SQLAlchemy 裸写 `Enum(MyStrEnum)` 默认发送大写成员名（`'QUEUED'`）和无下划线类型名（`runstatus`），接真实 PG 立刻报 `InvalidTextRepresentation`；我封装 `pg_enum()` 统一绑定蛇形类型名与小写 `.value`，并写反射单测锁死 15 个枚举列与迁移 100% 一致。
+2. **Celery `asyncio.run()` 跨事件循环连接池崩溃**：Celery 任务反复新建/关闭 Event Loop，若复用常规连接池会在第 2 次任务报 `Event loop is closed`；我让 Worker 在 `worker_init` / `worker_process_init` 自动切 `NullPool` 并在 `_run_async()` 收尾 `dispose_engine()`，同时给 API 池加 `pool_pre_ping=True` 与 `pool_recycle=1800`，再配合 180s 租约心跳续租与 Beat 每 60s 僵死 Run 自动回收。
+3. **表达式 GIN 索引失效**：SQLAlchemy 写 `func.to_tsvector("simple", ...)` 会把 `"simple"` 当绑定参数 `$1` 导致 PG 规划器不走 `to_tsvector('simple', ...)` 表达式 GIN 索引；改为 `literal_column("'simple'")` 后精确命中索引，并补齐了 `0004_performance_indexes`（Outbox 未发布部分索引、`memories` GIN/HNSW/精确键索引等）。
+4. **上下文防注入逃逸与 Prompt Cache**：在 `ContextEngine` 中强制转义不可信数据里的 `</document>` / `</retrieved_context>` 防 XML Breakout 注入，把 `tool_results` 也纳入不可信隔离；开启 `cache_friendly=True` 将静态安全规则与 L2 仓库规则固定在 `system` 前缀吃满 KV Cache，超长会话由 Harness 两阶段压缩（按原子 `assistant+tool` 轮次归档）守住窗口上限。

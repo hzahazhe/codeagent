@@ -146,6 +146,13 @@ async def decide_approval(
             status_code=409, detail=f"该审批已处理（当前状态 {approval.status.value}）"
         )
 
+    # 审批有效期校验（对齐 approvals/domain.py 的 is_expired 规则）：超时未决的审批自动落为 EXPIRED 并拒绝放行
+    now = datetime.now(UTC)
+    if approval.expires_at is not None and now > approval.expires_at:
+        approval.status = ApprovalStatus.EXPIRED
+        await session.commit()
+        raise HTTPException(status_code=409, detail="该审批已过期，无法再批准或拒绝")
+
     # 对用户输入做标准化（转小写、去首尾空白），提升接口容错性
     decision = body.decision.lower().strip()
     # 严格校验枚举值，非法输入返回 400 Bad Request
@@ -161,7 +168,7 @@ async def decide_approval(
     # 记录审批理由
     approval.decision_reason = body.reason
     # 记录带 UTC 时区的决策时间戳
-    approval.decided_at = datetime.now(UTC)
+    approval.decided_at = now
 
     # 查询该审批关联的 Run 记录，用于检查 Run 当前是否真的在等待审批
     run = await session.get(Run, approval.run_id)

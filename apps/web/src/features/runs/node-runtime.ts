@@ -33,6 +33,8 @@ export interface NodeDef {
 export const NODE_DEFS: NodeDef[] = [
   { key: "validate_input", label: "Validate Input" },
   { key: "retrieve_context", label: "Retrieve Context" },
+  { key: "complexity_router", label: "Complexity Router" },
+  { key: "fast_plan", label: "Fast Plan" },
   { key: "research_agent", label: "Research", agentRole: "research" },
   { key: "plan_agent", label: "Plan", agentRole: "planning" },
   { key: "plan_verifier", label: "Verify Plan" },
@@ -69,6 +71,17 @@ export function deriveNodeRuntime(events: RunEvent[]): Record<string, NodeRuntim
 
     if (event.type === "node.started" && node) {
       runtime[node] = { status: "running" };
+    } else if (event.type === "workflow.routed") {
+      // 复杂度路由完成：标记路由器成功，并将未被选中的另一条分支节点置为 skipped
+      runtime.complexity_router = { status: "succeeded" };
+      const executionPath =
+        typeof event.payload.execution_path === "string" ? event.payload.execution_path : "";
+      if (executionPath === "fast") {
+        runtime.research_agent = { status: "skipped" };
+        runtime.plan_agent = { status: "skipped" };
+      } else if (executionPath === "full") {
+        runtime.fast_plan = { status: "skipped" };
+      }
     } else if (event.type === "node.completed" && node) {
       runtime[node] = {
         status: "succeeded",

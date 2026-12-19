@@ -589,16 +589,27 @@ Run 过程中生成的持久化文件。**数据库只存元数据和引用**，
 | `evaluation_run status` | `pending`、`running`、`completed`、`failed` |
 | `verdict` | `pass`、`fail`、`error` |
 
+### 8.5 枚举与生产索引对齐说明（迁移 `0001`–`0004`）
+
+- **ORM 枚举严格对齐**：全部 15 个 PostgreSQL 原生枚举列统一由 `orm_base.pg_enum(enum_cls, name)` 构造，显式绑定蛇形类型名与小写 `.value`，确保与 `0001_initial.py` DDL 100% 一致。
+- **高频查询性能索引（`0004_performance_indexes`）**：
+  - `ix_outbox_messages_unpublished`：`outbox_messages (created_at ASC) WHERE published_at IS NULL` 部分索引，优化每 2 秒 Outbox Relay 轮询；
+  - `ix_memories_fts`：`memories` 的 `GIN (to_tsvector('simple', title || ' ' || content))` 表达式索引（配合代码侧 `literal_column("'simple'")` 字面量命中索引）；
+  - `ix_memories_embedding_hnsw`：`memories` 余弦距离 HNSW 向量索引；
+  - `ix_memories_owner_norm_key`：`memories (owner_id, normalized_key) WHERE normalized_key IS NOT NULL` 加速精确去重与版本演化查询；
+  - `ix_code_chunks_symbol_id`：`code_chunks (symbol_id) WHERE symbol_id IS NOT NULL` 加速符号批量反查代码块；
+  - `ix_runs_task_created` / `ix_runs_status_created`：`runs` 列表页倒序分页复合索引。
+
 ---
 
 ## 附：如何更新这份文档
 
 数据库结构由 **Alembic 迁移**（`migrations/versions/`）和 **ORM 模型**（4 个 `models.py`/`orm_models.py` 文件）定义。
 
-- **改了 ORM 模型** → 生成迁移：`.venv/Scripts/python.exe -m alembic revision --autogenerate -m "描述"`
-- **重新生成 schema.sql**：`.venv/Scripts/python.exe -m alembic upgrade head --sql > schema.sql`
-- **本文档需同步更新**：改了字段，记得回头改这里的表格。
+- **改了 ORM 模型** → 生成迁移：`uv run alembic revision --autogenerate -m "描述"`
+- **重新生成 schema.sql**：`uv run alembic upgrade head --sql > schema.sql`
+- **本文档需同步更新**：改了字段或索引，记得回头改这里的表格。
 
 ---
 
-_最后更新：2026-11-01，覆盖 22 张表（含迁移 `0003_run_lease` 新增的租约字段）。_
+_最后更新：2026-12-19，覆盖 22 张表与完整迁移链 `0001_initial` → `0002_indexes` → `0003_run_lease` → `0004_performance_indexes`（与根目录 `schema.sql` 完全同步）。_

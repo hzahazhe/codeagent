@@ -32,11 +32,12 @@ Run 执行器 ──────────────────────
 
 from __future__ import annotations  # 启用延迟求值类型注解
 
+import asyncio  # 异步后台任务（用于 Run 执行期定期续租心跳）
 import json  # 序列化结构化产物（计划、测试/审查/验证报告）落盘
 import os  # 读取进程 PID，构造当前 Worker 租约持有者标识
 import socket  # 读取主机名，与 PID 拼接为全局可区分的 lease_owner
 import traceback  # 捕获异常完整堆栈摘要写入 run.failed 便于线上排查
-from contextlib import asynccontextmanager  # 将异步资源（Postgres Checkpointer）包装为 async with 上下文管理器
+from contextlib import asynccontextmanager, suppress  # 异步上下文管理与清理期异常抑制
 from datetime import UTC, datetime, timedelta  # UTC 时间戳与租约过期时间计算
 from pathlib import Path  # 跨平台本地文件路径处理
 from typing import Any  # 通用类型注解
@@ -50,19 +51,24 @@ from repoforge_core.repositories.domain.models import Repository  # 仓库 ORM �
 from repoforge_core.retrieval.engine import HybridRetrievalEngine  # 四路混合检索引擎（FTS + Vector + Symbol + Graph）
 from repoforge_core.retrieval.reranker import CodeAwareReranker  # 二阶段代码感知重排器
 from repoforge_core.runs.domain import RunStateMachine  # Run 状态机合法性守卫（定义允许的状态转移图）
+from repoforge_core.runs.lease import Lease  # 租约领域值对象（统一判定租约是否过期）
 from repoforge_core.runs.orm_models import Run, RunStatus, Task  # 核心数据库 ORM 模型
 from repoforge_core.shared.infrastructure.database import AsyncSessionLocal  # 异步 SQLAlchemy 会话工厂
 from repoforge_core.shared.infrastructure.settings import settings  # 全局环境变量配置对象
 from repoforge_core.tools.builtin import create_executor  # 沙箱内置工具执行器工厂
-from sqlalchemy import select, update  # SQLAlchemy 查询与原子条件更新（CAS）构造器
+from sqlalchemy import and_, or_, select, update  # SQLAlchemy 查询与原子条件更新（CAS）构造器
 
 from repoforge_worker.events import RunEventPublisher  # 双写事件发布器（写 Postgres run_events + 推 Redis 频道）
 from repoforge_worker.workspace import prepare_workspace  # 隔离工作区准备器（git clone --no-hardlinks 防污染原仓）
 
 # 模块级幂等标记：LangGraph 的 checkpoint 表只需要在当前 Worker 进程初始化一次，避免每次 Run 都执行建表 DDL
 _checkpoint_ready = False
-# 单次 Run 的默认租约时长（与 Celery task_soft_time_limit=1800s 对齐）
-_LEASE_TTL_SECONDS = 1800
+# 单次 Run 的短期租约时长（180 秒，由后台心跳每 60 秒续租，既支持数十分钟长任务又能在 Worker 宕机后 3 分钟内自动接管）
+_LEASE_TTL_SECONDS = 180
+# 租约续租心跳间隔（秒），为 TTL 的 1/3，留出两次容错窗口
+_LEASE_RENEW_INTERVAL_SECONDS = 60
+# 审批单默认有效期（24 小时），防止陈旧审批在代码仓演化后被误批
+_APPROVAL_TTL_HOURS = 24
 
 
 def _worker_lease_owner() -> str:
@@ -130,7 +136,8 @@ async def execute_run(run_id: str, resume_value: Any = None) -> dict[str, Any]:
 
         # 消费者幂等保护（与 Outbox Relay 的“至少一次投递”配对，是分布式异步系统的标配护栏）：
         # 1) 已处于终态（succeeded/failed/cancelled）的 Run 绝不重复执行；
-        # 2) 首次执行（resume_value is None）若已非 queued 状态，说明已被其他 Worker 领跑，直接忽略；
+        # 2) 首次执行（resume_value is None）若处于 RUNNING 但其租约已过期（Worker 崩溃遗留），允许接管恢复；
+        #    若仍处于有效租约期内或非 QUEUED，说明已被其他活跃 Worker 领跑，直接幂等跳过；
         # 3) 恢复执行（resume_value is not None）若不在 waiting_approval 状态，忽略重复唤醒消息。
         from repoforge_core.runs.domain import RunStatus as DomainStatus
 
@@ -139,7 +146,22 @@ async def execute_run(run_id: str, resume_value: Any = None) -> dict[str, Any]:
         )
         if RunStateMachine.is_terminal(current_status):  # 守卫 1：终态短路
             return {"status": "already_terminal", "run_id": run_id, "run_status": current_status.value}
-        if resume_value is None and current_status != DomainStatus.QUEUED:  # 守卫 2：防重复领跑
+
+        # 借助 runs/lease.py 领域对象判断现有租约是否已超时失效（仅当 lease_expires_at 明确过期时才视为可接管）
+        stale_running = False
+        if (
+            resume_value is None
+            and current_status == DomainStatus.RUNNING
+            and getattr(run, "lease_expires_at", None) is not None
+        ):
+            lease_snap = Lease(
+                owner=str(getattr(run, "lease_owner", "") or ""),
+                expires_at=run.lease_expires_at.timestamp(),
+                version=int(getattr(run, "version", 1) or 1),
+            )
+            stale_running = lease_snap.is_expired()
+
+        if resume_value is None and current_status != DomainStatus.QUEUED and not stale_running:  # 守卫 2：防重复领跑
             return {"status": "already_started", "run_id": run_id, "run_status": current_status.value}
         if resume_value is not None and current_status != DomainStatus.WAITING_APPROVAL:  # 守卫 3：防非法恢复
             return {
@@ -167,6 +189,8 @@ async def execute_run(run_id: str, resume_value: Any = None) -> dict[str, Any]:
 
     publisher = RunEventPublisher(AsyncSessionLocal, uid)  # 初始化该 Run 专属的事件发布器
     mcp_client: Any = None  # 若配置了外部 MCP Server，持有其客户端实例以便在 finally 中彻底回收子进程/连接
+    heartbeat_task: asyncio.Task[None] | None = None  # 后台租约心跳续租协程句柄，finally 中必取消
+    lease_owner = _worker_lease_owner()  # 当前 Worker 进程的唯一租约持有者标识
     usage: dict[str, int] = {"tokens_used": 0, "tool_calls_made": 0}  # 实时累计本次执行的 Token 与工具调用次数
 
     async def emit(event: Any) -> None:
@@ -186,17 +210,26 @@ async def execute_run(run_id: str, resume_value: Any = None) -> dict[str, Any]:
         await publisher.emit(event)  # 转发写入 Postgres run_events 并推送 Redis SSE 频道
 
     try:  # 全局异常兜底块：保证 Worker 绝不会静默挂掉，任何崩溃都会落盘 run.failed
-        # ── 2. 原子 CAS 抢占状态与租约（queued / waiting_approval -> running）──
-        # 用单条数据库原子条件更新 `WHERE id = :id AND status = :expected` 消除双 Worker 并发领跑窗口，
-        # 同时递增乐观锁 version 并写入 lease_owner / lease_expires_at。
+        # ── 2. 原子 CAS 抢占状态与租约（queued / waiting_approval / 过期僵死 running -> running）──
+        # 用单条数据库原子条件更新消除双 Worker 并发领跑窗口，同时递增乐观锁 version 并写入短期租约。
         expected_status = RunStatus.QUEUED if resume_value is None else RunStatus.WAITING_APPROVAL
-        claimed = await _claim_run(uid, expected_status=expected_status, lease_owner=_worker_lease_owner())
+        claimed = await _claim_run(
+            uid,
+            expected_status=expected_status,
+            lease_owner=lease_owner,
+            allow_stale_takeover=(resume_value is None),
+        )
         if not claimed:
             return {
                 "status": "already_claimed",
                 "run_id": run_id,
                 "expected_status": expected_status.value,
             }
+        # 启动后台租约续租心跳：每隔 60 秒原子延长 lease_expires_at，证明本 Worker 存活
+        heartbeat_task = asyncio.create_task(
+            _lease_heartbeat_loop(uid, lease_owner),
+            name=f"lease-heartbeat-{uid}",
+        )
 
         if resume_value is None:  # 首次启动路径
             await publisher.emit_raw(  # 发射启动事件，通知前端时间线开始渲染
@@ -367,6 +400,10 @@ async def execute_run(run_id: str, resume_value: Any = None) -> dict[str, Any]:
         return {"status": "failed", "run_id": run_id, "error": detail}
 
     finally:
+        if heartbeat_task is not None:  # 退出前立即停止后台租约心跳，防止任务结束后继续续租
+            heartbeat_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await heartbeat_task
         if mcp_client is not None:  # 无论成功、挂起还是异常，始终关闭外部 MCP 子进程/HTTP 连接池防泄漏
             try:
                 await mcp_client.close()
@@ -523,6 +560,7 @@ async def _create_pending_approval(run_id: UUID, state: dict[str, Any]) -> str |
         if isinstance(change, dict) and change.get("path")
     ]
     action_hash = f"{run_id}:plan"  # 确定性审批业务键
+    expires_at = datetime.now(UTC) + timedelta(hours=_APPROVAL_TTL_HOURS)  # 审批单 24 小时有效期，防陈旧误批
 
     async with AsyncSessionLocal() as session:
         existing = (
@@ -530,11 +568,13 @@ async def _create_pending_approval(run_id: UUID, state: dict[str, Any]) -> str |
         ).scalar_one_or_none()
 
         if existing is not None:
-            # 重试或动态 Re-plan 再次触发审批门：复用旧记录并重置决策字段，避免表内堆积幽灵记录
+            # 重试或动态 Re-plan 再次触发审批门：复用旧记录并重置决策字段与过期时间，避免表内堆积幽灵记录
             existing.status = ApprovalStatus.PENDING
             existing.decided_at = None
             existing.decided_by = None
             existing.decision_reason = None
+            existing.expires_at = expires_at
+            existing.scope_json = {"files": files, "summary": plan.get("summary", "")}
             await session.commit()
             return str(existing.id)
 
@@ -547,6 +587,7 @@ async def _create_pending_approval(run_id: UUID, state: dict[str, Any]) -> str |
             status=ApprovalStatus.PENDING,
             requested_by="planning_agent",
             scope_json={"files": files, "summary": plan.get("summary", "")},
+            expires_at=expires_at,
         )
         session.add(approval)
         await session.commit()
@@ -559,21 +600,31 @@ async def _claim_run(
     expected_status: RunStatus,
     lease_owner: str,
     lease_ttl_seconds: int = _LEASE_TTL_SECONDS,
+    allow_stale_takeover: bool = False,
 ) -> bool:
     """
-    原子 CAS 抢占 Run 执行权与租约（杜绝双 Worker 并发领跑同一个 Run）。
+    原子 CAS 抢占 Run 执行权与租约（杜绝双 Worker 并发领跑同一个 Run，同时支持过期租约接管）。
 
-    通过单条 `UPDATE runs SET status='running', version=version+1, lease_owner=..., lease_expires_at=...
-    WHERE id=:run_id AND status=:expected_status RETURNING id` 实现数据库级原子排他抢占：
-    - 仅当当前状态严格等于 `expected_status` 时更新成功并返回 True；
-    - 若另一 Worker 已抢先一步将其更新为 RUNNING，则受影响行数为 0，直接返回 False。
+    - 正常场景：仅当 `status == expected_status` 时原子切为 `RUNNING` 并递增 `version`；
+    - 故障恢复场景（`allow_stale_takeover=True`）：若原 Worker 宕机导致 `status == RUNNING` 且
+      `lease_expires_at <= now`，允许新 Worker 通过同一条原子 `UPDATE ... RETURNING id` 安全接管。
     """
     now = datetime.now(UTC)
     expires_at = now + timedelta(seconds=lease_ttl_seconds)
+    status_cond: Any = Run.status == expected_status
+    if allow_stale_takeover:
+        status_cond = or_(
+            Run.status == expected_status,
+            and_(
+                Run.status == RunStatus.RUNNING,
+                Run.lease_expires_at.is_not(None),
+                Run.lease_expires_at <= now,
+            ),
+        )
     async with AsyncSessionLocal() as session:
         stmt = (
             update(Run)
-            .where(Run.id == run_id, Run.status == expected_status)
+            .where(Run.id == run_id, status_cond)
             .values(
                 status=RunStatus.RUNNING,
                 version=Run.version + 1,
@@ -586,6 +637,48 @@ async def _claim_run(
         claimed_id = (await session.execute(stmt)).scalar_one_or_none()
         await session.commit()
         return claimed_id is not None
+
+
+async def _renew_run_lease(
+    run_id: UUID,
+    lease_owner: str,
+    *,
+    lease_ttl_seconds: int = _LEASE_TTL_SECONDS,
+) -> bool:
+    """单次原子续租：仅当 `lease_owner` 仍为当前 Worker 且 `status == RUNNING` 时延长租期（防脑裂覆盖）。"""
+    now = datetime.now(UTC)
+    next_expires = now + timedelta(seconds=lease_ttl_seconds)
+    async with AsyncSessionLocal() as session:
+        stmt = (
+            update(Run)
+            .where(
+                Run.id == run_id,
+                Run.status == RunStatus.RUNNING,
+                Run.lease_owner == lease_owner,
+            )
+            .values(lease_expires_at=next_expires, updated_at=now)
+            .returning(Run.id)
+        )
+        renewed = (await session.execute(stmt)).scalar_one_or_none()
+        await session.commit()
+        return renewed is not None
+
+
+async def _lease_heartbeat_loop(
+    run_id: UUID,
+    lease_owner: str,
+    *,
+    interval_seconds: float = _LEASE_RENEW_INTERVAL_SECONDS,
+) -> None:
+    """后台租约续租循环：每隔 `interval_seconds` 刷新一次 `lease_expires_at`，续租失权或异常时安全退出。"""
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            ok = await _renew_run_lease(run_id, lease_owner)
+            if not ok:  # Run 已离开 RUNNING 态或租约已被其他 Worker 接管，停止继续续租
+                return
+        except Exception:  # noqa: BLE001 - 单次续租网络抖动不拖垮主业务，下个周期继续尝试
+            continue
 
 
 async def _transition(
@@ -673,14 +766,31 @@ async def _persist_artifacts(run_id: UUID, state: dict[str, Any]) -> None:
             digest = hashlib.sha256(content.encode("utf-8")).hexdigest()  # 计算内容完整性校验摘要
             path = root / f"{artifact_type}.txt"  # 构造落盘文件路径
             path.write_text(content, encoding="utf-8")  # 持久化正文到磁盘
-            session.add(  # 写入数据库索引行，供 API 按 URI 与哈希提供下载/核验
-                Artifact(
-                    run_id=run_id,
-                    artifact_type=artifact_type,
-                    uri=str(path.relative_to(Path(settings.artifact_root))).replace("\\", "/"),
-                    sha256=digest,
-                    size_bytes=len(content.encode("utf-8")),
-                    attributes={"mime": "text/plain"},
+            uri = str(path.relative_to(Path(settings.artifact_root))).replace("\\", "/")
+            size_bytes = len(content.encode("utf-8"))
+            # 幂等 upsert：若审批恢复/重试再次落盘同名产物，原地更新元数据，杜绝表内重复行导致查询 500
+            existing = (
+                await session.execute(
+                    select(Artifact)
+                    .where(Artifact.run_id == run_id, Artifact.artifact_type == artifact_type)
+                    .order_by(Artifact.id.desc())
+                    .limit(1)
                 )
-            )
+            ).scalar_one_or_none()
+            if existing is not None:
+                existing.uri = uri
+                existing.sha256 = digest
+                existing.size_bytes = size_bytes
+                existing.attributes = {"mime": "text/plain"}
+            else:
+                session.add(  # 写入数据库索引行，供 API 按 URI 与哈希提供下载/核验
+                    Artifact(
+                        run_id=run_id,
+                        artifact_type=artifact_type,
+                        uri=uri,
+                        sha256=digest,
+                        size_bytes=size_bytes,
+                        attributes={"mime": "text/plain"},
+                    )
+                )
         await session.commit()  # 批量提交全部产物索引

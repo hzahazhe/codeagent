@@ -24,7 +24,8 @@ export default defineConfig({
     port: 5173,
     proxy: {
       "/api": {
-        target: "http://127.0.0.1:8000",
+        // 本地开发默认指向 127.0.0.1:8000；Docker Compose 下自动读取 VITE_API_URL=http://api:8000
+        target: process.env.VITE_API_URL || "http://127.0.0.1:8000",
         changeOrigin: true,
       },
     },

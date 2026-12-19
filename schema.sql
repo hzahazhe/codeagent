@@ -101,9 +101,9 @@ CREATE TABLE symbol_edges (
     FOREIGN KEY(source_symbol_id) REFERENCES symbols (id)
 );
 
-CREATE INDEX ix_symbol_edges_source_symbol_id ON symbol_edges (source_symbol_id);
-
 CREATE INDEX ix_symbol_edges_revision_id ON symbol_edges (revision_id);
+
+CREATE INDEX ix_symbol_edges_source_symbol_id ON symbol_edges (source_symbol_id);
 
 CREATE TABLE code_chunks (
     id UUID NOT NULL, 
@@ -500,6 +500,42 @@ ALTER TABLE runs ADD COLUMN lease_expires_at TIMESTAMP WITH TIME ZONE;
 CREATE INDEX ix_runs_lease_owner ON runs (lease_owner);
 
 UPDATE alembic_version SET version_num='0003_run_lease' WHERE alembic_version.version_num = '0002_indexes';
+
+-- Running upgrade 0003_run_lease -> 0004_performance_indexes
+
+CREATE INDEX IF NOT EXISTS ix_outbox_messages_unpublished
+        ON outbox_messages (created_at ASC)
+        WHERE published_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS ix_memories_fts
+        ON memories
+        USING gin (to_tsvector('simple', (title || ' ' || content)));
+
+DO $$
+        BEGIN
+            CREATE INDEX IF NOT EXISTS ix_memories_embedding_hnsw
+            ON memories
+            USING hnsw (embedding vector_cosine_ops);
+        EXCEPTION WHEN OTHERS THEN
+            RAISE NOTICE 'skip memories hnsw index: %', SQLERRM;
+        END
+        $$;
+
+CREATE INDEX IF NOT EXISTS ix_memories_owner_norm_key
+        ON memories (owner_id, normalized_key)
+        WHERE normalized_key IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS ix_code_chunks_symbol_id
+        ON code_chunks (symbol_id)
+        WHERE symbol_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS ix_runs_task_created
+        ON runs (task_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS ix_runs_status_created
+        ON runs (status, created_at DESC);
+
+UPDATE alembic_version SET version_num='0004_performance_indexes' WHERE alembic_version.version_num = '0003_run_lease';
 
 COMMIT;
 

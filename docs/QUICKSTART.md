@@ -91,7 +91,7 @@ pnpm --filter web dev
 
 前端会自动在 http://localhost:5173 打开。
 
-Vite 开发代理会将 `/api` 请求转发到 `http://127.0.0.1:8000`。
+Vite 开发代理默认将 `/api` 请求转发到 `http://127.0.0.1:8000`（Docker Compose 下自动读取 `VITE_API_URL=http://api:8000`）。
 
 ---
 
@@ -150,7 +150,7 @@ pnpm --filter web typecheck
 
 ### Q: 前端代理请求失败
 
-确认 Vite 配置中的 proxy 目标地址是 `http://127.0.0.1:8000`。
+确认 Vite 配置中的 proxy 目标地址（本地默认 `http://127.0.0.1:8000`，Docker Compose 下由环境变量 `VITE_API_URL` 指定为 `http://api:8000`）。
 
 ### Q: Celery Worker 不接收任务
 

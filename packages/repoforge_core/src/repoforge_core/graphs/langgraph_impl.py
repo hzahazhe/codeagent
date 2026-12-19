@@ -327,21 +327,67 @@ async def _retrieve_memories(
     ]
 
 
-# 同步函数：将 State 中的记忆列表拼接成一段可直接嵌入 Prompt 的文本块
-def _memory_block(state: SoftwareChangeState, limit: int = 5) -> str:
-    """把记忆压成提示文本；没有记忆时返回空串（而不是一句"无"占空间）。"""
-    # 获取记忆命中列表，若无则兜底为空列表
+# 同步函数：将 State 中的 L4 长期记忆转换为带分数与来源的不可信 ContextChunk 元组（供 ContextEngine 分层裁剪与防注入隔离）
+def _memory_chunks(state: Any, limit: int = 5) -> tuple[Any, ...]:
+    """将 State 中的 `memory_hits` 转为 `ContextChunk(layer=MEMORY, trusted=False)` 列表。"""
     hits = state.get("memory_hits") or []
-    # 若没有任何命中记忆，直接返回空字符串 ""，避免向 LLM 发送无意义的噪声文本
     if not hits:
-        return ""
-    # 提取前 limit 条记忆，每条的内容进一步截断到 200 字符，格式化为 Markdown 无序列表项
-    lines = [
-        f"- [{hit.get('type')}] {hit.get('title')}: {hit.get('content', '')[:200]}"
+        return ()
+    from repoforge_core.contexts import ContextChunk, ContextLayer
+
+    return tuple(
+        ContextChunk(
+            layer=ContextLayer.MEMORY,
+            text=f"[{hit.get('type')}] {hit.get('title')}: {str(hit.get('content', ''))[:300]}",
+            trusted=False,
+            score=float(hit.get("score") or 0.0),
+            source=f"memory:{hit.get('id') or hit.get('route') or 'l4'}",
+        )
         for hit in hits[:limit]
-    ]
-    # 拼接标题头与换行符返回
-    return "历史经验（来自之前的任务，仅供参考）：\n" + "\n".join(lines) + "\n\n"
+    )
+
+
+# 同步函数：将 State 中的代码检索命中转换为带分数、文件路径与起止行号的不可信 ContextChunk 元组
+def _knowledge_chunks(state: Any, limit: int = 8) -> tuple[Any, ...]:
+    """将 State 中的 `context_hits` 转为 `ContextChunk(layer=KNOWLEDGE, trusted=False)` 列表。"""
+    hits = state.get("context_hits") or []
+    if not hits:
+        return ()
+    from repoforge_core.contexts import ContextChunk, ContextLayer
+
+    chunks: list[ContextChunk] = []
+    for rank, hit in enumerate(hits[:limit], start=1):
+        raw_score = hit.get("score")
+        # 若检索命中未显式带分，则按倒数排名赋予递减权重，保证预算裁剪优先保留靠前高相关片段
+        score = float(raw_score) if raw_score is not None else round(1.0 / rank, 4)
+        start_line = hit.get("start_line")
+        end_line = hit.get("end_line")
+        chunks.append(
+            ContextChunk(
+                layer=ContextLayer.KNOWLEDGE,
+                text=(
+                    f"来源通道={hit.get('source') or 'hybrid'}\n"
+                    f"{str(hit.get('preview') or '')[:240]}"
+                ),
+                trusted=False,
+                score=score,
+                source=str(hit.get("file_path") or "") or None,
+                start_line=int(start_line) if start_line is not None else None,
+                end_line=int(end_line) if end_line is not None else None,
+            )
+        )
+    return tuple(chunks)
+
+
+# 同步函数：将 State 中的记忆列表经统一 XML 隔离封装为提示文本（保留给直接调用场景）
+def _memory_block(state: SoftwareChangeState, limit: int = 5) -> str:
+    """把记忆经 `<retrieved_context>` 防注入封装成提示文本；没有记忆时返回空串。"""
+    chunks = list(_memory_chunks(state, limit=limit))
+    if not chunks:
+        return ""
+    from repoforge_core.contexts import wrap_untrusted_context
+
+    return "历史经验（来自之前的任务，仅供参考）：\n" + wrap_untrusted_context(chunks, kind="memory") + "\n\n"
 
 
 def _rules_block(state: Any) -> str:
@@ -451,22 +497,15 @@ async def _promote_experience(services: GraphServices, state: SoftwareChangeStat
 # ═════════════════════════════════════════════════════════════════
 
 
-# 同步函数：将代码检索引擎召回的代码片段压缩为目录索引式的提示词
+# 同步函数：将代码检索引擎召回的代码片段经统一 XML 隔离封装为提示词（保留给直接调用场景）
 def _context_block(state: SoftwareChangeState, limit: int = 8) -> str:
-    """把检索结果压缩成一段提示文本。（文档字符串略）"""
-    hits = state.get("context_hits") or []
-    # 如果没检索到结果，明确在提示词中引导 Agent 主动调用搜索工具探索
-    if not hits:
+    """把检索结果经 `<retrieved_context>` 防注入封装为提示文本。"""
+    chunks = list(_knowledge_chunks(state, limit=limit))
+    if not chunks:
         return "（未检索到相关代码，请自行用 repository.search_code 探索）"
-    lines = []
-    # 遍历前 limit（默认 8）条命中结果，下标从 1 开始编号
-    for i, hit in enumerate(hits[:limit], start=1):
-        # 仅拼接“文件路径:起止行号”、“召回来源”和“前 180 字符的预览”，引导 Agent 按需 read_file
-        lines.append(
-            f"{i}. {hit.get('file_path')}:{hit.get('start_line')}-{hit.get('end_line')}"
-            f"  来源={hit.get('source')}\n   {hit.get('preview', '')[:180]}"
-        )
-    return "\n".join(lines)
+    from repoforge_core.contexts import wrap_untrusted_context
+
+    return wrap_untrusted_context(chunks, kind="knowledge")
 
 
 # 同步函数：专门应对 LLM 输出不规范 JSON 的宽容解析器
@@ -515,8 +554,10 @@ async def _run_agent(
     node_key: str | None = None,
     allowed_tools_override: tuple[str, ...] | None = None,  # 可选：供 Multi-Agent 权限单调衰减强制收窄工具白名单
     max_model_tokens: int = 120_000,  # 可选：供 Multi-Agent 层级 BudgetReservation 强制收窄单子任务 Token 预算
+    include_memories: bool = False,  # 是否通过 ContextEngine 注入 L4 长期记忆（不可信隔离层）
+    include_knowledge: bool = True,  # 是否通过 ContextEngine 注入检索代码片段（不可信隔离层）
 ) -> dict[str, Any]:
-    """在某个 Graph 节点里跑一次 Agent。（文档字符串略）"""
+    """在某个 Graph 节点里跑一次 Agent，并统一经 `ContextEngine` 装配分层防注入上下文。"""
     # 1. 获取当前角色的配置档案（如 researcher、planner、coder、reviewer）
     profile = _profile(profile_key)
     # 2. 确定节点名称（用于事件追踪），未指定时默认使用角色名
@@ -531,7 +572,7 @@ async def _run_agent(
         policy_engine=sandboxed_after_approval() if allow_write else default_policy(),
     )
 
-    # 4. 组装本次节点执行的请求参数与资源预算（防止单个节点死循环消耗无限 Token）
+    # 4. 组装本次节点执行的请求参数、分层上下文与资源预算（防止单个节点死循环消耗无限 Token）
     # 若上游（如 ParallelDAGExecutor）传入了权限衰减后的 allowed_tools_override，则严格使用收窄后的白名单；
     # 否则合并角色原生允许工具与本 Run 绑定的外部 MCP 工具（保序去重，最大化推理端 KV Cache 命中率）
     effective_allowed_tools = (
@@ -549,6 +590,11 @@ async def _run_agent(
             "max_model_tokens": max(1, int(max_model_tokens)),
             "max_tool_calls": 40,
         },  # 硬性护栏：受子任务预留预算或全局上限约束
+        # L2 仓库硬规则固定走 ContextEngine 静态层（放 system 吃满 Prompt Cache）；
+        # L4 长期记忆与代码检索片段走不可信隔离层（自动 XML 防逃逸转义 + 按分预算裁剪）
+        rules_context=_rules_block(state),
+        memory_chunks=_memory_chunks(state) if include_memories else (),
+        knowledge_chunks=_knowledge_chunks(state) if include_knowledge else (),
     )
 
     # 5. 发送“节点开始”事件，通知前端更新 UI 进度条
@@ -1164,19 +1210,23 @@ def _make_software_change_nodes(services: GraphServices) -> dict[str, Any]:
     # ── 节点 3：只读调研 Agent（先搞清楚代码现状与根因，再动手规划）──
     async def research_agent(state: SoftwareChangeState) -> dict[str, Any]:
         """研究阶段：定位相关文件、理解现状、分析根因。"""
-        # 组装调研提示词：按“任务目标 -> L2 硬规则 -> L4 历史经验 -> 检索目录 -> JSON 输出契约”分层注入
+        # 组装调研提示词：L2 硬规则、L4 长期记忆与检索代码片段均交由 _run_agent -> ContextEngine 统一分层防注入注入
         objective = (
             f"任务目标：{state.get('objective')}\n\n"
-            f"{_rules_block(state)}"
-            f"{_memory_block(state)}"
-            f"已检索到的相关代码：\n{_context_block(state)}\n\n"
-            "请使用只读工具（搜索、读文件、查符号）深入研究，"
-            "然后只输出一个 JSON，字段：\n"
+            "请结合上方受控上下文中的历史经验与检索代码（如未命中请主动用 repository.search_code 探索），"
+            "使用只读工具（搜索、读文件、查符号）深入研究，然后只输出一个 JSON，字段：\n"
             '{"relevant_files": [...], "key_symbols": [...], '
             '"current_behavior": "...", "root_cause": "...", "confidence": 0.0}'
         )
-        # 启动 research_agent（默认 allow_write=False，安全策略层强制只读，无法改文件或跑写命令）
-        result = await _run_agent(services, state, "research_agent", objective)
+        # 启动 research_agent（默认 allow_write=False，安全策略层强制只读，并注入 L4 长期记忆与代码检索层）
+        result = await _run_agent(
+            services,
+            state,
+            "research_agent",
+            objective,
+            include_memories=True,
+            include_knowledge=True,
+        )
         # 提取容错解析后的 JSON 字典；若为空则兜底空字典
         research = result["output"] or {}
         # 补齐关键默认字段，避免下游节点读取时出现 KeyError 或类型缺失
@@ -1197,13 +1247,11 @@ def _make_software_change_nodes(services: GraphServices) -> dict[str, Any]:
         is_replan = int(state.get("repair_count", 0)) > 0 and not (
             state.get("test_result") or {}
         ).get("passed", True)
-        # 组装规划提示词，严格约束输出包含 changes / test_commands / rollback 的结构化 JSON
+        # 组装规划提示词（L2 硬规则与检索代码片段由 ContextEngine 统一分层防注入注入）
         objective = (
             f"任务目标：{state.get('objective')}\n\n"
-            f"{_rules_block(state)}"
             f"{retry_feedback}"
             f"研究结论：{research}\n\n"
-            f"相关代码：\n{_context_block(state)}\n\n"
             "请输出一个 JSON 计划，字段：\n"
             '{"summary": "...", "changes": ['
             '{"path": "...", "action": "modify|create", '
@@ -1420,13 +1468,11 @@ def _make_software_change_nodes(services: GraphServices) -> dict[str, Any]:
                     if ctx.dependency_outputs
                     else ""
                 )
-                # 组装专属单文件子任务提示词，强约束该子 Agent 只改自己负责的文件，严禁越界写竞争
+                # 组装专属单文件子任务提示词（L2 硬规则与检索代码片段由 ContextEngine 统一分层注入）
                 sub_objective = (
                     f"全局任务目标：{state.get('objective')}\n\n"
-                    f"{_rules_block(state)}"
                     f"你的专属并行子任务（{ctx.task.client_id}）：\n{ctx.task.objective}\n"
-                    f"{dep_note}"
-                    f"相关代码：\n{_context_block(state)}\n\n"
+                    f"{dep_note}\n"
                     "修改规范：\n"
                     "1. 修改已有文件优先使用 workspace.edit_file，新建或极小文件可用 workspace.write_file；\n"
                     "2. 只能修改你负责的这一个文件，绝对禁止触碰其他子任务负责的文件！"
@@ -1478,13 +1524,11 @@ def _make_software_change_nodes(services: GraphServices) -> dict[str, Any]:
                 ),
             }
         else:
-            # ── 单文件 / 修复轮次标准编码路径（零多智能体编排开销）──
+            # ── 单文件 / 修复轮次标准编码路径（零多智能体编排开销；L2 规则与检索片段由 ContextEngine 注入）──
             objective = (
                 f"任务目标：{state.get('objective')}\n\n"
-                f"{_rules_block(state)}"
                 f"{repair_feedback}"
                 f"已批准的计划：{plan_text}\n\n"
-                f"相关代码：\n{_context_block(state)}\n\n"
                 "修改规范：\n"
                 "1. 修改已有文件优先使用 workspace.edit_file 做精准局部替换（先 read_file 核对原文）；\n"
                 "2. 仅新建文件或极小文件使用 workspace.write_file，也可用 workspace.apply_patch；\n"
@@ -1643,16 +1687,16 @@ def _make_software_change_nodes(services: GraphServices) -> dict[str, Any]:
                 f"越界修改（Plan Scope Drift）：修改了未在已批准计划中声明的文件 {drift_files}"
             )
 
-        # 在硬规则之外，再请 review_agent（只读模式）做语义级代码审查（截断至 8000 字）
+        # 在硬规则之外，再请 review_agent（只读模式）做语义级代码审查（L2 规则由 ContextEngine 放静态 system 层）
         reviewed = await _run_agent(
             services,
             state,
             "review_agent",
-            f"{_rules_block(state)}"
             "请审查以下代码变更，关注：是否实现计划、是否有明显 bug、是否引入安全风险。\n"
             '输出 JSON：{"approved": true/false, "concerns": ["..."]}\n\n'
             f"```diff\n{review_payload[:8000]}\n```",
             node_key="review_agent",
+            include_knowledge=False,
         )
 
         # 合并裁决（一票否决制）：必须“零确定性硬规则违规”且“语义审查也批准”，最终才算 approved=True
@@ -2010,21 +2054,12 @@ def build_code_question_graph(services: GraphServices) -> StateGraph:
         # 返回增量状态：代码片段与仓库规则，供后续 answer 节点注入 Prompt
         return {"context_hits": hits, "repo_rules": repo_rules}
 
-    # 5. 定义问答内部节点 3：运行 qa_agent 生成带文件行号引用的回答
+    # 5. 定义问答内部节点 3：运行 qa_agent 生成带文件行号引用的回答（L2 规则与检索代码经 ContextEngine 隔离注入）
     async def answer(state: CodeQuestionState) -> dict[str, Any]:
-        # 将检索结果拼成简要提示词，要求模型每个结论必须标注“文件:行号”
         objective = (
             f"问题：{state.get('objective')}\n\n"
-            f"{_rules_block(state)}"
-            f"检索到的代码：\n"
-            + (
-                "\n".join(
-                    f"- {h.get('file_path')}:{h.get('start_line')} {h.get('preview', '')[:160]}"
-                    for h in (state.get("context_hits") or [])[:8]
-                )
-                or "（无）"
-            )
-            + "\n\n请只依据事实回答；每个结论都要标注 文件:行号。"
+            "请只依据上方检索到的代码事实回答（如证据不足可主动调用 repository.search_code / read_file）；"
+            "每个结论都要标注 文件:行号。"
         )
         # 复用 _run_agent 执行问答。
         # 注：因为 _run_agent 的类型签名声明了 state: SoftwareChangeState，而此处传入的是 CodeQuestionState，
@@ -2035,6 +2070,7 @@ def build_code_question_graph(services: GraphServices) -> StateGraph:
             "qa_agent",
             objective,
             node_key="answer",  # type: ignore[arg-type]
+            include_knowledge=True,
         )
         # 提取回答文本，并将命中的前 8 个代码位置打包为 citations 列表供前端渲染跳转链接
         return {

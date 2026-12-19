@@ -114,3 +114,70 @@ async def relay_once(limit: int = 50) -> dict[str, Any]:
         await session.commit()  # 统一提交本批消息的 published_at 更新，并释放 FOR UPDATE 行锁
 
     return {"scanned": len(rows), "published": published, "failed": failed}  # 返回本轮中继监控指标
+
+
+async def recover_expired_leases(limit: int = 20) -> dict[str, Any]:
+    """
+    僵死 Run 自动回收器（接入 `repoforge_core.runs.lease.Lease` 领域判定）。
+
+    扫描处于 `RUNNING` 态且 `lease_expires_at <= now` 的孤儿 Run（通常由 Worker OOM / SIGKILL 导致）：
+    - 使用 `FOR UPDATE SKIP LOCKED` 避免多实例重复回收；
+    - 通过 `Lease.is_expired()` 复核租约确已过期；
+    - 将其标记为 `FAILED`、清空租约并递增 `version`，同时写入 `run.lease_expired` 审计事件，
+      让前端明确看到“Worker 心跳超时已回收”，绝不永久卡死在 RUNNING。
+    """
+    from repoforge_core.runs.lease import Lease
+    from repoforge_core.runs.orm_models import Run, RunStatus
+    from repoforge_core.shared.infrastructure.database import AsyncSessionLocal
+    from repoforge_worker.events import RunEventPublisher
+
+    now = datetime.now(UTC)
+    now_ts = now.timestamp()
+    recovered_ids: list[str] = []
+
+    async with AsyncSessionLocal() as session:
+        stale_runs = list(
+            (
+                await session.execute(
+                    select(Run)
+                    .where(
+                        Run.status == RunStatus.RUNNING,
+                        Run.lease_expires_at.is_not(None),
+                        Run.lease_expires_at <= now,
+                    )
+                    .order_by(Run.lease_expires_at.asc())
+                    .limit(limit)
+                    .with_for_update(skip_locked=True)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for run in stale_runs:
+            lease = Lease(
+                owner=str(run.lease_owner or ""),
+                expires_at=run.lease_expires_at.timestamp() if run.lease_expires_at else 0.0,
+                version=int(run.version or 1),
+            )
+            if not lease.is_expired(now_ts):
+                continue
+            expired_owner = run.lease_owner or "unknown"
+            run.status = RunStatus.FAILED
+            run.error_message = f"Worker 租约已过期（原持有者={expired_owner}），任务已自动回收"
+            run.lease_owner = None
+            run.lease_expires_at = None
+            run.version = int(run.version or 1) + 1
+            recovered_ids.append(str(run.id))
+        await session.commit()
+
+    # 提交状态后再追加审计事件，避免事件发射器持有外层行锁
+    for rid in recovered_ids:
+        from uuid import UUID
+
+        pub = RunEventPublisher(AsyncSessionLocal, UUID(rid))
+        try:
+            await pub.emit_raw("run.lease_expired", {"reason": "worker_lease_timeout"})
+        finally:
+            await pub.close()
+
+    return {"scanned": len(stale_runs), "recovered": len(recovered_ids), "run_ids": recovered_ids}

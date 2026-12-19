@@ -11,7 +11,7 @@ RUN apt-get update \
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
 # Copy project metadata & workspace sources
-COPY pyproject.toml uv.lock README.md ./
+COPY pyproject.toml uv.lock README.md alembic.ini ./
 COPY packages/repoforge_core ./packages/repoforge_core
 COPY apps/api ./apps/api
 COPY apps/worker ./apps/worker

@@ -61,6 +61,21 @@ describe("deriveNodeRuntime", () => {
     expect(runtime.coding_agent?.status).toBe("failed");
   });
 
+  it("workflow.routed 根据 Fast Path / Full Path 自动将未走分支标为 skipped", () => {
+    const fastRuntime = deriveNodeRuntime([
+      event("workflow.routed", { node: "complexity_router", execution_path: "fast" }),
+    ]);
+    expect(fastRuntime.complexity_router?.status).toBe("succeeded");
+    expect(fastRuntime.research_agent?.status).toBe("skipped");
+    expect(fastRuntime.plan_agent?.status).toBe("skipped");
+
+    const fullRuntime = deriveNodeRuntime([
+      event("workflow.routed", { node: "complexity_router", execution_path: "full" }),
+    ]);
+    expect(fullRuntime.complexity_router?.status).toBe("succeeded");
+    expect(fullRuntime.fast_plan?.status).toBe("skipped");
+  });
+
   it("没有 node 字段的事件不会污染状态表", () => {
     const runtime = deriveNodeRuntime([event("node.started")]);
     expect(Object.keys(runtime)).toHaveLength(0);
@@ -79,6 +94,8 @@ describe("buildGraphNodes", () => {
     expect(NODE_DEFS.map((n) => n.key)).toEqual([
       "validate_input",
       "retrieve_context",
+      "complexity_router",
+      "fast_plan",
       "research_agent",
       "plan_agent",
       "plan_verifier",

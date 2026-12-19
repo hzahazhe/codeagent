@@ -24,17 +24,17 @@ RepoForge 是一个面向本地 Git 代码仓库的软件工程 Agent 平台。�
   - **L2 声明式仓库硬规则（参考 Claude Code / Codex / Antigravity）**：确定性分层加载 `REPOFORGE.md` / `AGENTS.md` / `CLAUDE.md` 及 `.repoforge/rules/*.md`（支持 YAML frontmatter `globs:` 路径按需触发），优先级高于历史经验；
   - **L4 跨任务经验库（PostgreSQL + pgvector）**：强制 `MemoryCandidate → 8 步校验 → Promote` 防投毒，支持 `SUPERSEDED` 版本演化链（高置信度更新替代旧记忆）、按记忆类型区分的半衰期时间衰减（`EPISODIC` 90d / `SEMANTIC` 365d）、召回访问计数回写与结构化根因/踩坑沉淀。
 - **纵深安全治理层（Agent Harness & Sandbox）**：
-  - `AgentHarness` 统一拦截所有模型/工具调用：Token/工具/时间预算账本、**上下文窗口自动压缩（Context Compaction，严格保持 `assistant(tool_calls)`/`tool` 配对）**、连续 3 轮工具指纹死循环熔断、`KEYED` 幂等键防写操作重复执行、审计事件密钥脱敏；
+  - `AgentHarness` 统一拦截所有模型/工具调用：接入 `ContextEngine`（九层预算裁剪、XML 闭合标签逃逸防御、`cache_friendly` 静态前缀缓存分离）与 `LoopStrategyRegistry`；内置 Token/工具/时间预算账本、**两阶段上下文窗口自动压缩（阶段 1 压工具正文 + 阶段 2 按原子 `assistant+tool` 轮次归档，严格保持 `tool_call_id` 配对）**、连续 3 轮工具指纹死循环熔断、`KEYED` 幂等键防写操作重复执行、审计事件密钥脱敏；
   - **精准局部代码编辑**：除整文件写入与 `git apply` 外，提供 `workspace.edit_file`（Search-and-Replace + 唯一性校验与多匹配行号定位），避免大模型覆写大文件截断或 unified diff 算错行号；
   - `PolicyEngine` + `ProcessRunner` 纵深防御：禁止修改 `.env` / `.git/config` / `.aws/credentials` 及 `..` 路径逃逸，命令执行强制 `shell=False`、argv 数组、白名单程序与环境变量白名单；
   - **物理工作区隔离**：使用 `git clone --local --no-hardlinks` 为每次 Run 创建独立副本，绝不污染用户原始仓库。
 - **多模型 OpenAI 兼容协议适配**：基于 `httpx` 实现 `OpenAICompatibleChatModel` / `OpenAICompatibleEmbeddingModel`，支持 DeepSeek、通义千问（DashScope）、OpenAI、硅基流动、本地 Ollama 与离线 `fake` 模式；内置工具名安全编码映射（`workspace.write_file` ↔ `workspace__write_file`）、畸形参数容错自纠与 429/5xx 指数退避重试。
-- **异步解耦与全链路可观测**：FastAPI + Celery 多队列隔离 + Outbox 补投模式 + SSE 断线补读（`Last-Event-ID` + 短事务查询防占满连接池）+ `GET /api/v1/runs/{run_id}/trace` 事件溯源 Trace 聚合接口（节点 Spans、工具耗时分布、治理命中统计）。
+- **异步解耦、租约自愈与全链路可观测**：FastAPI + Celery 多队列隔离（Worker 自动切 `NullPool` 防跨事件循环崩溃）+ Outbox 补投模式 + **Run 短期租约心跳续租 & 60 秒僵死任务自动回收（`runs/lease.py` + Beat `recover_stale_runs`）** + SSE 断线补读（`Last-Event-ID` + 短事务查询防占满连接池）+ `GET /api/v1/runs/{run_id}/trace` 事件溯源 Trace 聚合接口 + `GET /api/v1/agents/graphs` 静态图蓝图导出。
 - **双模生产级 MCP 集成（Server + Client + Bridge）**：`apps/repository_mcp` 支持 `stdio` 与 `Streamable HTTP`（`POST /mcp` + `GET /health`）双传输模式，暴露 6 个受控工具与 `resources/list` + `resources/read` 协议，强制接入 `PolicyEngine` 拦截 `.env`/密钥文件；`repoforge_core.mcp` 实现真实双模 `MCPClientManager`、ANSI/Bidi 纵深描述清洗、`CAPABILITY_DRIFT` 漂移熔断与 `MCPToolBridge`，并通过 `REPOFORGE_MCP_SERVERS_JSON` 无缝接入 Worker / LangGraph / `AgentHarness` 主链路。
 - **受控自我进化闭环（对标 `/learn` + Eval-Driven Gate）**：从 `run_events` 自动抽取进化信号 → `FailureMiner` 挖掘失败模式并自动生成改进假设 → **不可变安全红线硬校验**（一票否决越权变更）→ 真实 `benchmark_repo` 评测门禁对比 → 人工审批后物化为可 Git Review 的 L2 规则文件（`.repoforge/rules/learned-*.md`），支持秒级回滚（`.disabled`）。
 - **自动化评测与消融实验**：内置 `benchmark_repo` 靶场与 30 条评测用例，支持离线检索消融实验（Recall@K / MRR）、跨模块多跳影响面评测、受控自我进化闭环演示（`--mode evolve`）、离线冒烟测试和真实 LLM 端到端评测。
 
-> **模块范围说明**：`packages/repoforge_core` 中核心检索、分层记忆、计划治理、受控进化、双模 MCP、`documents.split_markdown` 与 `multiagent/` 并行 DAG 执行器均已接入生产主链路；其余 `contexts/`、`runs/lease.py`、`agents/loop.py` 作为可扩展基础设施原语保留并配有完整单测。
+> **模块范围说明**：`packages/repoforge_core` 中全部核心子系统——四路检索与 AST Code GraphRAG、L1–L4 分层记忆、`contexts/`（九层防注入上下文引擎 + `cache_friendly` 前缀缓存分离）、`agents/loop.py`（策略注册表与七阶段观测）、`runs/lease.py`（租约心跳与僵死任务自愈）、`graphs/definitions.py`（静态图蓝图 API）、计划治理、受控自我进化、双模 MCP、`documents.split_markdown` 与 `multiagent/` 并行 DAG 执行器——**均已接入生产主链路**并配有完整测试覆盖。
 
 ---
 
@@ -134,11 +134,11 @@ uv run python scripts/run_benchmark.py --mode live --output docs/BENCHMARK_REPOR
 ## 🧪 测试
 
 ```bash
-# 后端全量测试（单元 + 集成）
+# 后端全量测试（单元 + 集成，当前 297 passed）
 uv run pytest tests/ -v
 
-# 前端测试 / 类型检查 / 构建
-pnpm --filter web test
+# 前端测试（当前 16 passed）/ 类型检查 / 构建
+pnpm --filter web test --run
 pnpm --filter web typecheck && pnpm --filter web build
 ```
 

@@ -79,6 +79,8 @@ celery_app.conf.update(
         "repoforge.run_evaluation": {"queue": "evaluations"},
         # 发件箱事件中继补偿任务 -> 路由到 maintenance 队列
         "repoforge.relay_outbox": {"queue": "maintenance"},
+        # 僵死 Run 租约超时自动回收任务 -> 路由到 maintenance 队列
+        "repoforge.recover_stale_runs": {"queue": "maintenance"},
         # 其余所有 repoforge.* 前缀的杂项/维护任务统一归口到 maintenance 队列
         "repoforge.*": {"queue": "maintenance"},
     },
@@ -90,6 +92,11 @@ celery_app.conf.update(
         "relay-outbox": {
             "task": "repoforge.relay_outbox",
             "schedule": 2.0,
+        },
+        # 定时任务注册名：每 60.0 秒巡检一次租约过期的僵死 RUNNING 任务并安全回收
+        "recover-stale-runs": {
+            "task": "repoforge.recover_stale_runs",
+            "schedule": 60.0,
         },
     },
     # Worker 启动时主动导入的任务模块列表：

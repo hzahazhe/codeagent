@@ -120,7 +120,7 @@ services:
       context: .
       dockerfile: apps/worker/Dockerfile
     container_name: repoforge-beat
-    command: celery -A repoforge_worker.celery_app beat --loglevel=INFO
+    command: uv run celery -A repoforge_worker.celery_app beat --loglevel=INFO
     environment:
       REPOFORGE_ENV: development
       REPOFORGE_DATABASE_URL: postgresql+psycopg://repoforge:repoforge@postgres:5432/repoforge

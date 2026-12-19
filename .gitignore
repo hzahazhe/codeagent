@@ -16,6 +16,7 @@ node_modules/
 .pnpm-store/
 apps/web/dist/
 apps/web/.vite/
+*.tsbuildinfo
 
 # Environment
 .env
@@ -57,6 +58,4 @@ repoforge-data/
 # Docker
 docker-compose.override.yml
 
-# Lock files
-uv.lock
-pnpm-lock.yaml
+# 注意：uv.lock 与 pnpm-lock.yaml 为应用锁文件，保留在 Git 中以确保 docker compose 与 CI 可复现构建

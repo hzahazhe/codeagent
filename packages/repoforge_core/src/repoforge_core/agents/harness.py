@@ -19,6 +19,7 @@ from typing import Any, Protocol  # 泛型与协议接口
 from uuid import UUID  # Run ID 与节点执行 ID 类型
 
 from repoforge_core.agents.budget_ledger import BudgetLedger, BudgetLimits, BudgetStatus  # 预算账本
+from repoforge_core.agents.loop import DEFAULT_REGISTRY, LoopPhase, LoopStrategyRegistry  # 七阶段模型与 Loop 策略注册表
 from repoforge_core.agents.model_provider import (  # 统一模型协议与消息结构
     ChatModel,
     ModelMessage,
@@ -44,6 +45,10 @@ class AgentRequest:
     context_refs: tuple[str, ...] = ()  # 可选的外部上下文/产物引用列表
     allowed_tools: tuple[str, ...] = ()  # 本次执行允许暴露给模型的工具名白名单
     budget: dict[str, Any] = field(default_factory=dict)  # 本次执行的资源预算上限配置
+    # 可选结构化上下文层（交由 ContextEngine 统一做静态缓存分层、XML 防注入隔离与预算裁剪）
+    rules_context: str = ""  # 第 3 层：L2 声明式仓库硬规则（放稳定 system 前缀吃满 Prompt Cache）
+    memory_chunks: tuple[Any, ...] = ()  # 第 5 层：L4 长期记忆 ContextChunk 列表（不可信数据）
+    knowledge_chunks: tuple[Any, ...] = ()  # 第 6 层：检索代码/文档 ContextChunk 列表（不可信数据）
 
 
 @dataclass(frozen=True)
@@ -96,12 +101,14 @@ class AgentHarness:
         policy_engine: PolicyEngine | None = None,  # 工具权限安全策略引擎
         max_context_tokens: int = 24_000,  # 上下文窗口压缩触发软阈值（估算 Token 数）
         recent_keep_messages: int = 4,  # 压缩时强制完整保留的尾部热点消息条数
+        loop_registry: LoopStrategyRegistry | None = None,  # Loop 策略注册表（默认绑定全局 5 策略注册表）
     ) -> None:
         self.model = model  # 保存模型实例
         self.tool_registry = tool_registry or ToolRegistry()  # 未传则装载默认内置工具表
         self.policy_engine = policy_engine or PolicyEngine()  # 未传则使用最严格的默认只读策略
         self.max_context_tokens = max_context_tokens  # 保存上下文压缩阈值
         self.recent_keep_messages = recent_keep_messages  # 保存尾部保留条数
+        self.loop_registry = loop_registry or DEFAULT_REGISTRY  # 接入 agents/loop.py 策略注册表
 
     async def execute(
         self,
@@ -112,10 +119,14 @@ class AgentHarness:
         cancel_check: Callable[[], bool] | None = None,  # 可选协作式取消检查回调
     ) -> AgentResult:
         """驱动单个 Agent 执行“思考 → 工具调用 → 观察”循环，直至完成或触发安全护栏。"""
-        # ── 1. 初始化运行期状态 ──────────────────────────────────
+        # ── 1. 初始化运行期状态与 Loop 策略 ──────────────────────
         events: list[dict[str, Any]] = []  # 收集本次执行产生的本地事件列表
         budget = self._build_budget(request, profile)  # 初始化多维资源预算账本
         messages = self._build_initial_messages(request, profile)  # 组装 [system, user] 初始对话
+        # 接入 agents/loop.py：校验并解析 AgentProfile 声明的 Loop 策略（未知策略安全回退 react）
+        strategy_name = (
+            profile.strategy if self.loop_registry.get(profile.strategy) is not None else "react"
+        )
 
         iteration = 0  # 当前已执行的思考-行动轮数
         max_iterations = profile.max_iterations  # 从角色档案读取最大迭代上限
@@ -170,13 +181,17 @@ class AgentHarness:
             )
             response = await self.model.complete(model_req)  # 等待模型返回
 
-            # 3.5 记录本轮 Token 用量并发射迭代事件
+            # 3.5 记录本轮 Token 用量并发射迭代事件（携带 Loop 策略名与七阶段观测标识）
             tokens = response.usage.get("total_tokens", 0)  # 取出本轮总 Token 消耗
             budget.record_token_usage(tokens)  # 记入预算账本
             iter_payload = {
                 "iteration": iteration,
                 "tokens_used": tokens,
                 "has_tool_calls": bool(response.tool_calls),
+                "strategy": strategy_name,
+                "loop_phase": (
+                    LoopPhase.ACT.value if response.tool_calls else LoopPhase.STOP_CONTINUE.value
+                ),
             }
             events.append({"event_type": "agent.iteration", "payload": iter_payload})
             await self._emit(emit_event, "agent.iteration", iter_payload)
@@ -370,6 +385,7 @@ class AgentHarness:
             "content": last_response.content if last_response else "",
             "usage": budget.to_dict(),
             "iterations": iteration,
+            "strategy": strategy_name,
         }
 
         return AgentResult(
@@ -398,20 +414,32 @@ class AgentHarness:
     def _build_initial_messages(
         self, request: AgentRequest, profile: AgentProfile
     ) -> list[ModelMessage]:
-        """构造初始 [system, user] 对话消息列表。"""
-        system = (
-            f"你是 {profile.key}，版本 {profile.version}。\n\n"
-            f"{profile.purpose}\n\n"
-            f"规则:\n"
-            f"- 每次只调用一个工具\n"
+        """
+        通过 `ContextEngine` 构造初始 `[system, user]` 对话消息列表（Prompt Cache 友好模式）：
+        - 静态不变前缀（安全规则 + 角色说明 + L2 仓库硬规则 + 防注入声明）稳定留在 `system` 吃满 KV Cache；
+        - 动态不可信数据（L4 长期记忆 + 检索代码片段）经 `<retrieved_context>` 防逃逸隔离包装与分层裁剪后放入 `user`。
+        """
+        from repoforge_core.contexts import ContextBudget, ContextEngine
+
+        safety_rules = (
+            "规则:\n"
+            "- 每次只调用一个工具\n"
             f"- 最多 {profile.max_iterations} 次迭代\n"
-            f"- 只在有充分把握时才给出最终答案\n"
-            f"- 引用证据时标注来源\n"
+            "- 只在有充分把握时才给出最终答案\n"
+            "- 引用证据时标注来源"
         )
-        return [
-            ModelMessage(role="system", content=system),  # 系统角色指令
-            ModelMessage(role="user", content=request.objective),  # 具体任务目标
-        ]
+        agent_role = f"你是 {profile.key}，版本 {profile.version}。\n\n{profile.purpose}"
+        context_limit = int(request.budget.get("max_context_tokens") or self.max_context_tokens)
+        engine = ContextEngine(budget=ContextBudget(total_tokens=max(1024, context_limit)))
+        return engine.build(
+            safety_rules=safety_rules,
+            agent_role=agent_role,
+            user_project=request.rules_context,
+            memory=list(request.memory_chunks) if request.memory_chunks else None,
+            knowledge=list(request.knowledge_chunks) if request.knowledge_chunks else None,
+            user_message=request.objective,
+            cache_friendly=True,
+        )
 
     def _build_tools_for_model(self, allowed_names: tuple[str, ...]) -> list[dict[str, Any]]:
         """只把白名单中已注册的工具转为 OpenAI Function Calling JSON Schema。"""
@@ -499,6 +527,29 @@ def _estimate_message_tokens(msg: ModelMessage) -> int:
     return max(4, chars // 3)  # 保底 4 Token
 
 
+def _group_atomic_turns(middle: list[ModelMessage]) -> list[list[ModelMessage]]:
+    """
+    将中间历史消息切分为不可分割的原子交互轮次：
+    每个 `assistant(tool_calls)` 与其紧随的全部 `role="tool"` 响应必须绑定在同一组，
+    防止归档丢弃时拆散配对导致 OpenAI/DeepSeek API 报 HTTP 400。
+    """
+    groups: list[list[ModelMessage]] = []
+    idx = 0
+    while idx < len(middle):
+        msg = middle[idx]
+        if msg.role == "assistant" and msg.tool_calls:
+            group = [msg]
+            idx += 1
+            while idx < len(middle) and middle[idx].role == "tool":
+                group.append(middle[idx])
+                idx += 1
+            groups.append(group)
+        else:
+            groups.append([msg])
+            idx += 1
+    return groups
+
+
 def _compact_messages_if_needed(
     messages: list[ModelMessage],
     *,
@@ -507,13 +558,16 @@ def _compact_messages_if_needed(
     tool_preview_chars: int = 220,
 ) -> dict[str, int] | None:
     """
-    当对话上下文估算 Token 超过阈值时，原地压缩历史冗长工具观测结果。
+    两阶段上下文窗口自动压缩（原地修改 `messages`）：
+    - **阶段 1（保结构压正文）**：仅压缩中间历史区 `[2, tail_start)` 中冗长的 `tool` / `assistant` 正文，
+      保留全部 `tool_call_id` 配对链；
+    - **阶段 2（超长会话整轮归档兜底）**：若阶段 1 压完仍超过 `max_context_tokens`（例如 15~20 轮超长迭代），
+      按原子交互轮次（`assistant(tool_calls)` + 对应全部 `tool` 作为整体）从最老轮次起归档丢弃，
+      并在索引 2 处插入一条紧凑摘要，既守住上下文硬上限，又 100% 保持 OpenAI 消息协议合法。
 
     关键不变式：
-    1. 永远完整保留前 2 条（system 指令 + 初始 user 任务目标）；
-    2. 永远完整保留尾部最近 recent_keep 条热点消息，若边界落在 role="tool" 上，
-       自动向前延伸包含其前置 assistant(tool_calls)，保证 OpenAI 消息配对不破坏；
-    3. 中间历史区只压缩正文内容、不删除消息本身，确保 tool_call_id 引用链不断裂。
+    1. 永远完整保留前 2 条（`system` 静态规则 + 初始 `user` 任务目标）；
+    2. 永远完整保留尾部最近 `recent_keep` 条热点消息（且自动向左对齐包含配对的 `assistant(tool_calls)`）。
     """
     if max_context_tokens <= 0 or len(messages) <= 2 + recent_keep:  # 消息数还不多直接跳过
         return None
@@ -526,19 +580,14 @@ def _compact_messages_if_needed(
     # 若热点区第一条恰好是 role="tool"，必须往前扩展直到包含配对的 assistant(tool_calls)
     while tail_start > 2 and messages[tail_start].role == "tool":
         tail_start -= 1
-    if (
-        tail_start > 2
-        and messages[tail_start].role == "assistant"
-        and messages[tail_start].tool_calls
-    ):
-        pass  # 边界已精确对齐到合法的 assistant(tool_calls)
 
-    compacted_count = 0  # 记录本次压缩的消息条数
-    for idx in range(2, tail_start):  # 仅扫描中间历史区 [2, tail_start)
+    # ── 阶段 1：压缩中间历史区冗长正文（不删消息，保持全部 tool_call_id 配对完整）──
+    compacted_count = 0
+    for idx in range(2, tail_start):
         msg = messages[idx]
-        if msg.role == "tool" and len(msg.content) > tool_preview_chars + 100:  # 压缩冗长工具输出
+        if msg.role == "tool" and len(msg.content) > tool_preview_chars + 100:
             orig_len = len(msg.content)
-            preview = msg.content[:tool_preview_chars].replace("\n", " ")  # 保留前 220 字单行预览
+            preview = msg.content[:tool_preview_chars].replace("\n", " ")
             msg.content = (
                 f"[compacted tool={msg.name or 'unknown'} orig_chars={orig_len}] "
                 f"{preview} ...(历史观测已压缩，如需细节可重新调用工具)"
@@ -549,13 +598,58 @@ def _compact_messages_if_needed(
             msg.content = f"{msg.content[:350]} ...[compacted assistant orig_chars={orig_len}]"
             compacted_count += 1
 
-    if compacted_count == 0:  # 没有任何消息可压则返回 None
+    # ── 阶段 2：若阶段 1 后仍超预算，按原子轮次归档最老的历史交互（绝不拆散 tool_calls/tool 配对）──
+    tokens_mid = sum(_estimate_message_tokens(m) for m in messages)
+    archived_turns = 0
+    if tokens_mid > max_context_tokens and tail_start > 2:
+        middle = messages[2:tail_start]
+        groups = _group_atomic_turns(middle)
+        # 若最前一条已是上一轮生成的归档摘要，先剥离累加其历史计数避免堆叠多条摘要
+        prior_archived = 0
+        if (
+            groups
+            and len(groups[0]) == 1
+            and groups[0][0].role == "assistant"
+            and groups[0][0].content.startswith("[archived_history:")
+        ):
+            import re
+
+            m = re.search(r"omitted (\d+) earlier turns", groups[0][0].content)
+            if m:
+                prior_archived = int(m.group(1))
+            groups.pop(0)
+
+        kept_groups = list(groups)
+        current_tokens = (
+            sum(_estimate_message_tokens(m) for m in messages[:2])
+            + sum(_estimate_message_tokens(m) for g in kept_groups for m in g)
+            + sum(_estimate_message_tokens(m) for m in messages[tail_start:])
+        )
+        while current_tokens > max_context_tokens and kept_groups:
+            dropped = kept_groups.pop(0)
+            archived_turns += 1
+            current_tokens -= sum(_estimate_message_tokens(m) for m in dropped)
+
+        if archived_turns > 0:
+            total_omitted = prior_archived + archived_turns
+            summary_msg = ModelMessage(
+                role="assistant",
+                content=(
+                    f"[archived_history: omitted {total_omitted} earlier turns "
+                    "to stay within context window; rely on current objective and recent tool results]"
+                ),
+            )
+            rebuilt_middle = [summary_msg] + [m for g in kept_groups for m in g]
+            messages[2:tail_start] = rebuilt_middle
+
+    if compacted_count == 0 and archived_turns == 0:
         return None
 
-    tokens_after = sum(_estimate_message_tokens(m) for m in messages)  # 计算压缩后总 Token
+    tokens_after = sum(_estimate_message_tokens(m) for m in messages)
     return {
         "tokens_before": tokens_before,
         "tokens_after": tokens_after,
         "saved_tokens": max(0, tokens_before - tokens_after),
         "compacted_messages": compacted_count,
+        "archived_turns": archived_turns,
     }

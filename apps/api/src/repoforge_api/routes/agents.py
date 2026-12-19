@@ -26,9 +26,51 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 # AGENT_PROFILES 是内置的 Agent 角色注册表（key -> AgentProfile）；AgentProfile 是领域配置数据结构
 from repoforge_core.agents.profiles import AGENT_PROFILES, AgentProfile
+# 导入静态图蓝图定义（单一事实源，供前端工作流可视化与架构检查接口直接消费）
+from repoforge_core.graphs.definitions import (
+    CODE_QUESTION_GRAPH,
+    SOFTWARE_CHANGE_GRAPH,
+    GraphDefinition,
+)
 
 # 创建 Agent 子路由器：统一挂载在 /api/v1/agents 前缀下，并在 Swagger 文档中归类到 agents 分组
 router = APIRouter(prefix="/api/v1/agents", tags=["agents"])
+
+# 内置静态图蓝图注册表（按图名索引）
+_GRAPH_DEFINITIONS: dict[str, GraphDefinition] = {
+    SOFTWARE_CHANGE_GRAPH.name: SOFTWARE_CHANGE_GRAPH,
+    CODE_QUESTION_GRAPH.name: CODE_QUESTION_GRAPH,
+}
+
+
+def _graph_to_dict(graph: GraphDefinition) -> dict[str, Any]:
+    """将领域层静态 `GraphDefinition` 序列化为前端工作流画布可直接渲染的 JSON 结构。"""
+    return {
+        "name": graph.name,
+        "version": graph.version,
+        "entry_node": graph.entry_node,
+        "terminal_nodes": list(graph.terminal_nodes),
+        "nodes": [
+            {
+                "key": n.key,
+                "label": n.label,
+                "kind": n.kind.value,
+                "agent_role": n.agent_role,
+                "timeout_seconds": n.timeout_seconds,
+            }
+            for n in graph.nodes
+        ],
+        "edges": [
+            {
+                "source": e.source,
+                "target": e.target,
+                "kind": e.kind.value,
+                "condition": e.condition,
+                "max_iterations": e.max_iterations,
+            }
+            for e in graph.edges
+        ],
+    }
 
 
 class AgentResponse(BaseModel):
@@ -69,6 +111,22 @@ async def list_agents() -> list[AgentResponse]:
     """列出所有内置 Agent Profile（§22.1 GET /agents）。"""
     # 遍历内存注册表中的所有 AgentProfile，逐个转换为前端约定的 AgentResponse 列表
     return [_to_response(p) for p in AGENT_PROFILES.values()]
+
+
+# 注册静态图蓝图查询接口（必须在 `/{agent_key}` 通配路由之前声明，防止 "graphs" 被误匹配为 agent_key）
+@router.get("/graphs", response_model=list[dict[str, Any]])
+async def list_graph_definitions() -> list[dict[str, Any]]:
+    """列出所有内置 AgentGraph 静态拓扑蓝图（供前端可视化渲染，源自 `graphs/definitions.py` 单一事实源）。"""
+    return [_graph_to_dict(g) for g in _GRAPH_DEFINITIONS.values()]
+
+
+@router.get("/graphs/{graph_name}", response_model=dict[str, Any])
+async def get_graph_definition(graph_name: str) -> dict[str, Any]:
+    """按名称获取单个 AgentGraph 的完整节点与边定义。"""
+    graph = _GRAPH_DEFINITIONS.get(graph_name)
+    if graph is None:
+        raise HTTPException(status_code=404, detail=f"未知工作流图: {graph_name}")
+    return _graph_to_dict(graph)
 
 
 # 注册 GET /api/v1/agents/{agent_key}；路径参数 agent_key 由 FastAPI 自动提取并传入

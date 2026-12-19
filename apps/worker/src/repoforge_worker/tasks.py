@@ -283,3 +283,12 @@ def relay_outbox(self: Any) -> dict[str, Any]:
 
     # 在独立事件循环中执行一轮 Outbox 扫描与投递，返回本轮中继条数统计
     return _run_async(relay_once())
+
+
+# 注册僵死 Run 租约自动回收任务：由 Celery Beat 每 60 秒调度一次，路由到 maintenance 队列
+@celery_app.task(name="repoforge.recover_stale_runs", bind=True)
+def recover_stale_runs(self: Any) -> dict[str, Any]:
+    """扫描并回收租约已过期的僵死 RUNNING 任务（防止 Worker OOM/强杀导致 Run 永久卡死）。"""
+    from repoforge_worker.relay import recover_expired_leases
+
+    return _run_async(recover_expired_leases())
