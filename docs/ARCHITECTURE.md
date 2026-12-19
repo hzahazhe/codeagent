@@ -181,13 +181,13 @@ repoforge/
 │   └── repoforge_core/ # 核心业务逻辑
 │       └── src/repoforge_core/
 │           ├── shared/       # 基础设施（配置、数据库、错误）
-│           ├── runs/         # Run 状态机、事件和租约
+│           ├── runs/         # Run/Task/Approval/Artifact ORM、状态机、事件和租约
 │           ├── graphs/       # Graph 静态蓝图与 LangGraph 可执行工作流（含复杂度路由器）
 │           ├── agents/       # Agent Harness、Loop、Model 适配、Verifier
+│           ├── contexts/     # 九层防注入上下文引擎（XML 逃逸清洗 + Prompt Cache 分离）
 │           ├── multiagent/   # Coordinator、ParallelDAGExecutor 并行调度、权限单调衰减、预算预留
 │           ├── tools/        # 工具 Registry、内置工具（含 edit_file）、PolicyEngine、沙箱
 │           ├── mcp/          # 双模 MCP Client（stdio/HTTP）、漂移检测与 MCPToolBridge
-│           ├── approvals/    # 审批实体和决策
 │           ├── memory/       # L2 仓库硬规则与 L4 跨任务经验库（晋升/衰减/版本链）
 │           ├── indexing/     # AST + Tree-sitter 代码索引与 Markdown 分块
 │           ├── graphrag/     # AST 代码依赖图与标签传播社区摘要
